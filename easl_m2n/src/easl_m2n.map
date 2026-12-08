@@ -1,0 +1,4 @@
+/* Linker version script for libeasl_m2n.so: export only the public easl* API
+ * and keep every other symbol (the internal C++ helpers and configuration
+ * globals, whose names match NCCL M2N's) local to the library. */
+{ global: easl*; local: *; };

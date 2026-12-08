@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nccl-extensions"
-description = "Python bindings for the nccl-extensions communication libraries (nccl_ep, nccl_m2n)"
+description = "Python bindings for the nccl-extensions communication libraries (nccl_ep, nccl_m2n, easl_m2n)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE.txt"]
@@ -41,13 +41,13 @@ issues = "https://github.com/NVIDIA/nccl-extensions/issues"
 version = { attr = "nccl._extensions._version.__version__" }
 
 [tool.setuptools.packages.find]
-# This distribution owns only nccl/_extensions/, nccl/ep/, and nccl/m2n/ inside the shared
+# This distribution owns only nccl/_extensions/, nccl/ep/, nccl/m2n/ and nccl/easl_m2n/ inside the shared
 # `nccl` namespace; nccl4py owns nccl/__init__.py, nccl/_version.py, nccl/core/
 # and nccl/bindings/. Listing our subpackages explicitly (rather than "nccl*")
 # keeps a bare `nccl` package out of the wheel, so we never ship an __init__.py
 # that would collide with theirs.
 namespaces = true
-include = ["nccl._extensions*", "nccl.ep*", "nccl.m2n*"]
+include = ["nccl._extensions*", "nccl.ep*", "nccl.m2n*", "nccl.easl_m2n*"]
 
 [tool.setuptools.package-data]
 "nccl._extensions.bindings" = ["cynccl_*.pxd", "nccl_*.pxd"]
@@ -61,6 +61,10 @@ include = ["nccl._extensions*", "nccl.ep*", "nccl.m2n*"]
 "nccl.m2n" = [
     "lib/libnccl_m2n.so",
     "include/nccl_m2n.h",
+]
+"nccl.easl_m2n" = [
+    "lib/libeasl_m2n.so",
+    "include/easl_m2n.h",
 ]
 
 [tool.uv]

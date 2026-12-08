@@ -118,7 +118,7 @@ endif
 # we may not have). -Xlinker skips nvcc's own file-type sniffing, which
 # rejects a versioned libnccl.so.<N> outright.
 LIB_LDFLAGS := -Xlinker $(NCCL_LIB_FILE) \
-               -L$(CUDA_HOME)/lib64 -lcudart -lcuda
+               -L$(CUDA_HOME)/lib64 -lcudart -lcuda -ldl
 M2N_LIB_LDFLAGS := $(LIB_LDFLAGS) -Xlinker -rpath -Xlinker '$$ORIGIN'
 
 # Benchmarks and tests link against libnccl_m2n.so + MPI (for bootstrap).
@@ -173,6 +173,7 @@ LIB_HDRS := $(SRCDIR)/nccl_m2n.h \
             $(SRCDIR)/m2n_checked_math.h \
             $(SRCDIR)/m2n_handle.h \
             $(SRCDIR)/m2n_log.h \
+            $(SRCDIR)/m2n_nvtx.h \
             $(SRCDIR)/reshard_call_setup.h \
             $(SRCDIR)/staging_buffer.h \
             $(SRCDIR)/staging_primitives.cuh \

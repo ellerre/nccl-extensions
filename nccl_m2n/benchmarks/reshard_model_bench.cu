@@ -47,7 +47,46 @@
 #include <vector>
 
 #include "nccl_m2n.h"
+#include <cuda_profiler_api.h>
 #include <nlohmann/json.hpp>
+#if defined(__has_include)
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define BENCH_HAVE_NVTX 1
+#endif
+#endif
+
+/* Benchmark-side NVTX ranges ("m2n_bench" domain) that frame each parameter
+ * pattern and iteration, so library ranges nest under a readable label. */
+class BenchNvtxRange {
+public:
+  explicit BenchNvtxRange(const std::string& message) {
+#ifdef BENCH_HAVE_NVTX
+    static nvtxDomainHandle_t domain = nvtxDomainCreateA("m2n_bench");
+    domain_ = domain;
+    nvtxEventAttributes_t attr = {};
+    attr.version = NVTX_VERSION;
+    attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+    attr.messageType = NVTX_MESSAGE_TYPE_ASCII;
+    attr.message.ascii = message.c_str();
+    nvtxDomainRangePushEx(domain_, &attr);
+#else
+    (void)message;
+#endif
+  }
+  ~BenchNvtxRange() {
+#ifdef BENCH_HAVE_NVTX
+    nvtxDomainRangePop(domain_);
+#endif
+  }
+  BenchNvtxRange(const BenchNvtxRange&) = delete;
+  BenchNvtxRange& operator=(const BenchNvtxRange&) = delete;
+
+private:
+#ifdef BENCH_HAVE_NVTX
+  nvtxDomainHandle_t domain_ = nullptr;
+#endif
+};
 
 using json = nlohmann::json;
 
@@ -535,6 +574,8 @@ static void printUsage(const char* prog) {
          "node)\n");
   printf("  --no-dedup              Disable param deduplication\n");
   printf("  --validate              Validate correctness after warmup\n");
+  printf("  --profile               Wrap the per-pattern phase in cudaProfilerStart/Stop\n");
+  printf("                          (use with nsys --capture-range=cudaProfilerApi)\n");
   printf("  --validate-iterations <N>  Validation iterations (default: 3)\n");
   printf("  --verbose               Enable debug output\n");
   printf("  --help                  Show this help\n");
@@ -557,6 +598,7 @@ int main(int argc, char* argv[]) {
   bool validate = false;
   int validateIterations = 3;
   bool verbose = false;
+  bool profileWindow = false;
   const char* algorithm = "AUTO";
   const char* lbMode = "NODE_AWARE";
   ReshardApiMode apiMode = ReshardApiMode::Default;
@@ -582,6 +624,7 @@ int main(int argc, char* argv[]) {
       .flag("--validate", [&] { validate = true; })
       .integer("--validate-iterations", "--validate-iterations", &validateIterations)
       .flag("--verbose", [&] { verbose = true; })
+      .flag("--profile", [&] { profileWindow = true; })
       .enumValue("--algorithm", &algorithm, {{"auto", "AUTO"}, {"direct", "DIRECT"}, {"ring", "RING"}},
           "ERROR: unknown --algorithm '%s' (use 'auto', 'ring', or 'direct')\n")
       .apiMode("--api", &apiMode)
@@ -1009,9 +1052,18 @@ int main(int argc, char* argv[]) {
   int patternCount = 0;
   bool globalValidationPassed = true;
 
+  /* Profiling window: everything after the global warmup (first-call setup,
+   * sub-comm and DevComm creation) up to the end of the pattern loop. */
+  if (profileWindow) {
+    CUDACHECK(cudaDeviceSynchronize());
+    MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+    CUDACHECK(cudaProfilerStart());
+  }
+
   for (auto& patternGroup : patternGroups) {
     const auto& patternName = patternGroup.first;
     auto& pg = patternGroup.second;
+    BenchNvtxRange patternRange("pattern " + patternName);
     // Compute local bytes for this group, split by role
     size_t groupLocalBytes = 0;
     size_t trainerLocalBytes = 0;
@@ -1035,6 +1087,7 @@ int main(int argc, char* argv[]) {
 
     // Warmup per pattern
     for (int w = 0; w < warmup; w++) {
+      BenchNvtxRange warmupRange("warmup " + std::to_string(w));
       runGroup();
       MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
     }
@@ -1151,7 +1204,10 @@ int main(int argc, char* argv[]) {
       CUDACHECK(cudaDeviceSynchronize());
 
       auto t0 = std::chrono::high_resolution_clock::now();
-      runGroup();
+      {
+        BenchNvtxRange iterRange("timed " + std::to_string(it));
+        runGroup();
+      }
       auto t1 = std::chrono::high_resolution_clock::now();
 
       double latMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1204,6 +1260,11 @@ int main(int argc, char* argv[]) {
       fflush(stdout);
     }
     patternCount++;
+  }
+
+  if (profileWindow) {
+    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(cudaProfilerStop());
   }
 
   // Aggregate per-rank validation status across the world so the summary

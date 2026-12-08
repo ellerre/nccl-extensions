@@ -14,6 +14,7 @@ from setuptools import setup, Extension
 ROOT = Path(__file__).resolve().parent
 EP_PACKAGE = ROOT / "nccl" / "ep"
 M2N_PACKAGE = ROOT / "nccl" / "m2n"
+EASL_M2N_PACKAGE = ROOT / "nccl" / "easl_m2n"
 
 
 def _warn_missing_staged_library(library: Path, package: str) -> None:
@@ -30,6 +31,7 @@ def _warn_missing_staged_library(library: Path, package: str) -> None:
 
 _warn_missing_staged_library(EP_PACKAGE / "lib" / "libnccl_ep.so", "nccl.ep")
 _warn_missing_staged_library(M2N_PACKAGE / "lib" / "libnccl_m2n.so", "nccl.m2n")
+_warn_missing_staged_library(EASL_M2N_PACKAGE / "lib" / "libeasl_m2n.so", "nccl.easl_m2n")
 
 
 CUDA_HOME = os.environ.get("CUDA_HOME")
@@ -43,7 +45,7 @@ CUDA_INC = str(cuda_path / "include")
 
 
 PACKAGE = "nccl._extensions.bindings"
-LIBNAMES = ["nccl_ep", "nccl_m2n"]
+LIBNAMES = ["nccl_ep", "nccl_m2n", "easl_m2n"]
 
 
 def _ext(module: str, source: str, *, include_dirs: list[str] | None = None) -> Extension:

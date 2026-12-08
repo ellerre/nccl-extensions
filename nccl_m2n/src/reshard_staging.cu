@@ -49,6 +49,7 @@
 #include "reshard_types.h"
 #include "staging_buffer.h"
 #include "staging_profile.h"
+#include "m2n_nvtx.h"
 #include "staging_types.h"
 
 /* Advances the persistent flow-control generation for each reshard call. */
@@ -926,6 +927,23 @@ enum PipeHostStreamId {
   PIPE_HOST_STREAM_COUNT
 };
 
+static const char* pipeHostStreamName(PipeHostStreamId id) {
+  switch (id) {
+  case PIPE_HOST_STREAM_PACK: return "PACK";
+  case PIPE_HOST_STREAM_SOURCE_PUT: return "SOURCE_PUT";
+  case PIPE_HOST_STREAM_ROOT_COPY: return "ROOT_COPY (unpack)";
+  case PIPE_HOST_STREAM_RING_PUT: return "RING_PUT";
+  case PIPE_HOST_STREAM_ROOT_SIGNAL: return "ROOT_SIGNAL";
+  case PIPE_HOST_STREAM_FOLLOWER_WAIT: return "FOLLOWER_WAIT";
+  case PIPE_HOST_STREAM_FOLLOWER_UNPACK: return "FOLLOWER_UNPACK";
+  case PIPE_HOST_STREAM_FOLLOWER_SIGNAL: return "FOLLOWER_SIGNAL";
+  case PIPE_HOST_STREAM_ROOT_WAIT: return "ROOT_WAIT";
+  case PIPE_HOST_STREAM_CREDIT_SIGNAL: return "CREDIT_SIGNAL";
+  case PIPE_HOST_STREAM_CREDIT_WAIT: return "CREDIT_WAIT";
+  default: return "?";
+  }
+}
+
 enum PipeHostEventId {
   PIPE_HOST_EVENT_DEST_EDGE_READY,
   PIPE_HOST_EVENT_TARGET_PACK_DONE,
@@ -996,6 +1014,7 @@ public:
       if (pipeHostMaskContains(streamMask_, static_cast<int>(i))) {
         if (streams_[i] == nullptr) {
           NCCL_M2N_CUDACHECK(cudaStreamCreateWithFlags(&streams_[i], cudaStreamNonBlocking));
+          m2nNvtxNameStream(streams_[i], "m2n hostrma %s", pipeHostStreamName(static_cast<PipeHostStreamId>(i)));
         }
         if (joinEvents_[i] == nullptr) {
           NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&joinEvents_[i], cudaEventDisableTiming));
@@ -1021,6 +1040,7 @@ public:
       for (int ch = 0; ch < numChannels_; ch++) {
         if (channelPackStreams_[ch] == nullptr) {
           NCCL_M2N_CUDACHECK(cudaStreamCreateWithFlags(&channelPackStreams_[ch], cudaStreamNonBlocking));
+          m2nNvtxNameStream(channelPackStreams_[ch], "m2n hostrma PACK ch%d", ch);
         }
         if (channelPackJoinEvents_[ch] == nullptr) {
           NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&channelPackJoinEvents_[ch], cudaEventDisableTiming));
@@ -1117,6 +1137,7 @@ public:
     }
     if (entry->stream == nullptr) {
       NCCL_M2N_CUDACHECK(cudaStreamCreateWithFlags(&entry->stream, cudaStreamNonBlocking));
+      m2nNvtxNameStream(entry->stream, "m2n hostrma SOURCE_PUT peer%d", peer);
     }
     if (entry->joinEvent == nullptr) {
       NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&entry->joinEvent, cudaEventDisableTiming));
@@ -1148,6 +1169,7 @@ public:
     }
     if (entry->stream == nullptr) {
       NCCL_M2N_CUDACHECK(cudaStreamCreateWithFlags(&entry->stream, cudaStreamNonBlocking));
+      m2nNvtxNameStream(entry->stream, "m2n hostrma DEST_WAIT src%d", source);
     }
     if (entry->joinEvent == nullptr) {
       NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&entry->joinEvent, cudaEventDisableTiming));
@@ -2430,8 +2452,12 @@ static ncclResult_t launchStagingReshardPipeHostRma(
 
   /* Main per-round schedule.  RMA phase order is expressed by ncclWaitSignal
    * op counts, and same-rank CE/RMA dependencies are expressed by CUDA events. */
+  M2nNvtxRangeF scheduleRange(kM2nNvtxSync, "host_rma schedule: %zu rounds x %d channels", call->maxChunkRounds,
+                              hostParams->numChannels);
   for (size_t round = 0; round < call->maxChunkRounds; round++) {
+    M2nNvtxRangeF roundRange(kM2nNvtxSync, "host_rma round %zu", round);
     if (sourceRdmaStage) {
+      M2nNvtxRange stageRange("host_rma: pack + put", kM2nNvtxPack);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         NCCL_M2N_CHECK(pipeHostPhasedSourcePacks(hostParams, hostPlan, call, stagingBuffer, &pipeline, creditWaitStage,
                                                  streamForChannel(PIPE_HOST_STREAM_PACK, ch), round, ch));
@@ -2452,6 +2478,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (destRdmaStage) {
+      M2nNvtxRange stageRange("host_rma: wait data + ring forward", kM2nNvtxSync);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numRdmaSources; s++) {
           cudaStream_t destWaitStream = nullptr;
@@ -2472,6 +2499,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (destRdmaStage) {
+      M2nNvtxRange stageRange("host_rma: unpack (root copy)", kM2nNvtxUnpack);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numRdmaSources; s++) {
           NCCL_M2N_CHECK(pipeline.waitDestEdge(PIPE_HOST_STREAM_ROOT_COPY, PIPE_HOST_EVENT_DEST_EDGE_READY, round, ch,
@@ -2485,6 +2513,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (rootFanoutStage) {
+      M2nNvtxRange stageRange("host_rma: root signals followers", kM2nNvtxSync);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numRdmaSources; s++) {
           NCCL_M2N_CHECK(pipeline.waitDestEdge(PIPE_HOST_STREAM_ROOT_SIGNAL, PIPE_HOST_EVENT_DEST_EDGE_READY, round, ch,
@@ -2503,6 +2532,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (followerStage) {
+      M2nNvtxRange stageRange("host_rma: follower copy", kM2nNvtxUnpack);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numLsaSources; s++) {
           for (PipeHostCommId commId : kPipeHostCommIds) {
@@ -2535,6 +2565,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (rootFanoutStage) {
+      M2nNvtxRange stageRange("host_rma: root waits followers", kM2nNvtxSync);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numRdmaSources; s++) {
           NCCL_M2N_CHECK(pipeline.waitDestEdge(PIPE_HOST_STREAM_ROOT_WAIT, PIPE_HOST_EVENT_ROOT_SIGNAL_DONE, round, ch,
@@ -2553,6 +2584,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (creditSignalStage) {
+      M2nNvtxRange stageRange("host_rma: send credits", kM2nNvtxSync);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int s = 0; s < hostParams->numRdmaSources; s++) {
           NCCL_M2N_CHECK(pipeline.waitDestEdge(PIPE_HOST_STREAM_CREDIT_SIGNAL, PIPE_HOST_EVENT_ROOT_COPY_DONE, round,
@@ -2577,6 +2609,7 @@ static ncclResult_t launchStagingReshardPipeHostRma(
     }
 
     if (creditWaitStage) {
+      M2nNvtxRange stageRange("host_rma: wait credits", kM2nNvtxSync);
       for (int ch = 0; ch < hostParams->numChannels; ch++) {
         for (int t = 0; t < hostParams->numRdmaTargets; t++) {
           bool active = false;
@@ -2671,6 +2704,16 @@ extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
     NCCL_M2N_CHECK(m2nWaitCommReady(comm));
   }
   const ReshardCopyAlgorithm copyAlgo = reshardGetCopyAlgorithm();
+  /* Top-level timeline range: one per call, labeled with the active mode. */
+  auto nvtxModeName = [&]() -> const char* {
+    if (copyAlgo == RESHARD_COPY_ALGO_PACK) return "PACK";
+    if (copyAlgo == RESHARD_COPY_ALGO_DIRECT) return "DIRECT";
+    switch (reshardGetPipeNetMode()) {
+    case RESHARD_PIPE_NET_HOST_RMA: return "PIPE/host_rma";
+    default: return "PIPE/device";
+    }
+  };
+  M2nNvtxRangeF callRange(kM2nNvtxCall, "ncclReshard %s", nvtxModeName());
   int parentCommSize = 0;
   NCCL_M2N_CHECK(ncclCommCount(comm, &parentCommSize));
   const bool pipeSplitCandidate = copyAlgo == RESHARD_COPY_ALGO_PIPE && tensorRepCount(dstTensor) > 1;

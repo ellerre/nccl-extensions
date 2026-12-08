@@ -262,13 +262,14 @@ target_link_libraries(nccl_m2n_shared
       "$<BUILD_INTERFACE:${_NCCL_M2N_NCCL_TARGET}>"
       "$<INSTALL_INTERFACE:NCCL::nccl>"
       CUDA::cudart
-    PRIVATE CUDA::cuda_driver)
+    PRIVATE CUDA::cuda_driver ${CMAKE_DL_LIBS})
 target_link_libraries(nccl_m2n_static
     PUBLIC
       "$<BUILD_INTERFACE:${_NCCL_M2N_NCCL_TARGET}>"
       "$<INSTALL_INTERFACE:NCCL::nccl>"
       CUDA::cudart
-      CUDA::cuda_driver)
+      CUDA::cuda_driver
+      ${CMAKE_DL_LIBS})
 
 set(NCCL_M2N_PUBLIC_HEADERS src/nccl_m2n.h)
 file(MAKE_DIRECTORY "${NCCL_M2N_INCLUDE_DIR}")

@@ -1,0 +1,183 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# See LICENSE.txt for more license information.
+
+# ============================================================================
+# Shared configuration for the EASL M2N Makefile and benchmarks/Makefile.
+# ============================================================================
+#
+# Self-contained: nothing here reads from or writes to nccl_m2n/. Only the
+# repository's toolchain defaults (makefiles/common.mk) and the vendored NCCL
+# build are shared.
+#
+# Optional env: NCCL_HOME, CUDA_HOME, MPI_HOME, NVCC_GENCODE, DEBUG,
+# EASL_BUILDDIR. The output directory is EASL_BUILDDIR, not BUILDDIR, so a
+# BUILDDIR exported for the other extensions never redirects these outputs
+# into the shared build/ tree.
+# ============================================================================
+
+EASL_M2N_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+NCCL_EXTENSIONS_ROOT := $(abspath $(EASL_M2N_ROOT)/..)
+CXXSTD := -std=c++17
+NVCC_GENCODE ?= -gencode=arch=compute_80,code=sm_80 \
+                  -gencode=arch=compute_90,code=sm_90 \
+                  -gencode=arch=compute_100,code=sm_100
+include $(NCCL_EXTENSIONS_ROOT)/makefiles/common.mk
+
+# Default to the vendored NCCL submodule's build output, like nccl_m2n.
+NCCL_HOME ?= $(NCCL_EXTENSIONS_ROOT)/third_party/nccl/build
+
+# ── Required dependency checks (skipped for `clean` / `help`) ──────────────
+NO_DEPS_GOALS := clean help bench-clean
+SKIP_DEP_CHECK := $(if $(MAKECMDGOALS),$(if $(filter-out $(NO_DEPS_GOALS),$(MAKECMDGOALS)),,1))
+
+ifeq ($(SKIP_DEP_CHECK),)
+# ncclCommQueryProperties (LSA team size) is declared in nccl_device.h.
+ifeq ($(wildcard $(NCCL_HOME)/include/nccl_device.h),)
+$(error NCCL_HOME=$(NCCL_HOME) does not contain include/nccl_device.h. Point NCCL_HOME at an NCCL 2.30.5+ install)
+endif
+ifeq ($(wildcard $(NVCC)),)
+$(error NVCC not found at $(NVCC). Set CUDA_HOME correctly.)
+endif
+# NCCL_HOME may have only a versioned SONAME, not the libnccl.so that
+# -lnccl needs. Resolve the real file so both layouts link.
+NCCL_LIB_FILE := $(firstword $(wildcard $(NCCL_HOME)/lib/libnccl.so) \
+                             $(wildcard $(NCCL_HOME)/lib64/libnccl.so) \
+                             $(wildcard $(NCCL_HOME)/lib/libnccl.so.*) \
+                             $(wildcard $(NCCL_HOME)/lib64/libnccl.so.*))
+ifeq ($(NCCL_LIB_FILE),)
+$(error NCCL_HOME=$(NCCL_HOME) does not contain libnccl.so or a versioned libnccl.so.<N> under lib/ or lib64/)
+endif
+endif
+
+# ── MPI (benchmarks only — the library does not link MPI) ─────────────────
+ifdef MPI_HOME
+MPI_CFLAGS = -I$(MPI_HOME)/include
+MPI_LDFLAGS = -L$(MPI_HOME)/lib -lmpi
+else
+MPI_CFLAGS =
+MPI_LDFLAGS = -lmpi
+endif
+
+# ── Output directories ─────────────────────────────────────────────────────
+EASL_BUILDDIR ?= $(EASL_M2N_ROOT)/build
+LIBDIR := $(EASL_BUILDDIR)/lib
+BINDIR := $(EASL_BUILDDIR)/bin
+INCDIR := $(EASL_BUILDDIR)/include
+EASL_LIBNAME := libeasl_m2n.so
+EASL_LIBTARGET := $(LIBDIR)/$(EASL_LIBNAME)
+EASL_HEADER_TARGET := $(INCDIR)/easl_m2n.h
+
+SRCDIR := $(EASL_M2N_ROOT)/src
+BENCHDIR := $(EASL_M2N_ROOT)/benchmarks
+
+# ── Compiler flags ─────────────────────────────────────────────────────────
+INCLUDES := -isystem $(NCCL_HOME)/include \
+            -isystem $(NCCL_HOME)/include/nccl_device \
+            -isystem $(CUDA_HOME)/include \
+            -I$(SRCDIR) \
+            -isystem $(EASL_M2N_ROOT)/third_party
+
+NVCUFLAGS := -ccbin $(CXX) \
+             $(CXXSTD) \
+             -Xcompiler -fPIC \
+             -Xcompiler -Wall \
+             -DNCCL_OS_LINUX \
+             $(INCLUDES)
+
+NVCUFLAGS += $(NVCC_GENCODE)
+NVCUFLAGS += -O3
+
+ifeq ($(DEBUG),full)
+    NVCUFLAGS += -G -g -O0
+    $(info [DEBUG] Full device debugging enabled (-G -g))
+else ifeq ($(DEBUG),1)
+    NVCUFLAGS += -lineinfo -g
+    $(info [DEBUG] Line info enabled (-lineinfo -g))
+endif
+
+# ── Linker flags ───────────────────────────────────────────────────────────
+# Link NCCL_LIB_FILE by path rather than -lnccl (needs an unversioned .so
+# we may not have). -Xlinker skips nvcc's own file-type sniffing, which
+# rejects a versioned libnccl.so.<N> outright. -ldl: NVTX3 loads its tool
+# with dlopen.
+LIB_LDFLAGS := -Xlinker $(NCCL_LIB_FILE) \
+               -L$(CUDA_HOME)/lib64 -lcudart -ldl
+# The version script exports only the easl* API; every internal symbol stays
+# local, so libeasl_m2n.so and libnccl_m2n.so can be loaded in one process.
+EASL_VERSION_SCRIPT := $(SRCDIR)/easl_m2n.map
+EASL_LIB_LDFLAGS := $(LIB_LDFLAGS) -Xlinker -rpath -Xlinker '$$ORIGIN' \
+                    -Xlinker --version-script=$(EASL_VERSION_SCRIPT)
+
+# Benchmarks link libeasl_m2n.so + MPI. rpath '$ORIGIN/../lib' finds the .so
+# relative to the binary (build/bin -> build/lib), so in-tree runs need no
+# LD_LIBRARY_PATH.
+EASL_CLIENT_LDFLAGS := -L$(LIBDIR) -leasl_m2n \
+                       -Xlinker -rpath -Xlinker '$$ORIGIN/../lib'
+BENCH_LDFLAGS := $(LIB_LDFLAGS) $(MPI_LDFLAGS)
+
+# ── Library sources / headers ──────────────────────────────────────────────
+# All host-only C++ TUs: nvcc forwards them to the host compiler.
+LIB_SRCS := $(SRCDIR)/easl_config.cc \
+            $(SRCDIR)/easl_group.cc \
+            $(SRCDIR)/easl_init.cc \
+            $(SRCDIR)/easl_liveness.cc \
+            $(SRCDIR)/easl_membership.cc \
+            $(SRCDIR)/easl_reshard.cc \
+            $(SRCDIR)/easl_streams.cc \
+            $(SRCDIR)/easl_view.cc \
+            $(SRCDIR)/m2n_etcd.cc \
+            $(SRCDIR)/reshard_copy_range.cc \
+            $(SRCDIR)/reshard_mesh.cc \
+            $(SRCDIR)/reshard_sag_nccl.cc \
+            $(SRCDIR)/reshard_sag_view.cc \
+            $(SRCDIR)/reshard_scatter_ag.cc
+
+# ── NIXL lane transport of the view path ───────────────────────────────────
+# Set NIXL_HOME to a NIXL install (include/nixl.h, lib*/libnixl.so) to build
+# the easlView API (without it the view calls fail). nixl.h needs C++20, so that
+# TU is compiled by the host compiler into an object and linked in. It also needs
+# the CUDA driver API (stream memory operations), hence -lcuda (stub at link
+# time, the driver's libcuda.so.1 at run time).
+LIB_OBJS :=
+ifdef NIXL_HOME
+NIXL_LIBDIR := $(firstword $(wildcard $(NIXL_HOME)/lib/aarch64-linux-gnu/libnixl.so) \
+                           $(wildcard $(NIXL_HOME)/lib/x86_64-linux-gnu/libnixl.so) \
+                           $(wildcard $(NIXL_HOME)/lib64/libnixl.so) \
+                           $(wildcard $(NIXL_HOME)/lib/libnixl.so))
+ifeq ($(SKIP_DEP_CHECK),)
+ifeq ($(NIXL_LIBDIR),)
+$(error NIXL_HOME=$(NIXL_HOME) does not contain libnixl.so under lib/<arch>, lib64 or lib)
+endif
+endif
+NIXL_LIBDIR := $(dir $(NIXL_LIBDIR))
+NVCUFLAGS += -DEASL_WITH_NIXL
+OBJDIR := $(EASL_BUILDDIR)/obj
+NIXL_LANES_OBJ := $(OBJDIR)/reshard_sag_nixl_lanes.o
+LIB_OBJS += $(NIXL_LANES_OBJ)
+NIXL_CXXFLAGS := -std=c++20 -fPIC -O3 -Wall -DNCCL_OS_LINUX -DEASL_WITH_NIXL $(INCLUDES) -isystem $(NIXL_HOME)/include
+EASL_LIB_LDFLAGS += -L$(NIXL_LIBDIR) -lnixl -Xlinker -rpath -Xlinker $(NIXL_LIBDIR) \
+                    -L$(CUDA_HOME)/lib64/stubs -lcuda
+# Clients of libeasl_m2n resolve libnixl's own dependencies at link time.
+EASL_CLIENT_LDFLAGS += -Xlinker -rpath-link -Xlinker $(NIXL_LIBDIR)
+endif
+
+LIB_HDRS := $(SRCDIR)/easl_m2n.h \
+            $(SRCDIR)/easl_liveness.h \
+            $(SRCDIR)/easl_membership_internal.h \
+            $(SRCDIR)/easl_view_internal.h \
+            $(SRCDIR)/m2n_checked_math.h \
+            $(SRCDIR)/m2n_checks.h \
+            $(SRCDIR)/m2n_env_parse.h \
+            $(SRCDIR)/m2n_etcd.h \
+            $(SRCDIR)/m2n_handle.h \
+            $(SRCDIR)/m2n_log.h \
+            $(SRCDIR)/m2n_nvtx.h \
+            $(SRCDIR)/reshard_copy_range.h \
+            $(SRCDIR)/reshard_internal.h \
+            $(SRCDIR)/reshard_sag_lanes.h \
+            $(SRCDIR)/reshard_sag_nixl_common.h \
+            $(SRCDIR)/reshard_sag_plan.h \
+            $(SRCDIR)/reshard_sag_transport.h \
+            $(SRCDIR)/reshard_sag_view.h \
+            $(SRCDIR)/reshard_types.h

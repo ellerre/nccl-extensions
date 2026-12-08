@@ -23,6 +23,7 @@
 #include "m2n_checks.h"
 #include "reshard_internal.h"
 #include "staging_buffer.h"
+#include "m2n_nvtx.h"
 
 struct DevCommCacheEntry {
   ReshardDevCommCacheKey key;
@@ -634,6 +635,7 @@ ncclResult_t streamPoolAcquire(ncclComm_t comm, int dev, cudaStream_t* outStream
     NCCL_M2N_CUDACHECK_WARN(cudaStreamDestroy(fresh.stream));
     NCCL_M2N_FAIL(ncclSystemError, -1, "Failed to allocate stream-pool entry for device %d", dev);
   }
+  m2nNvtxNameStream(fresh.stream, "m2n work dev%d", dev);
   *outStream = fresh.stream;
   *outReadyEvent = fresh.readyEvent;
   *outDoneEvent = fresh.doneEvent;

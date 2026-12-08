@@ -11,6 +11,8 @@
 #include <chrono>
 #include <memory>
 
+#include "m2n_nvtx.h"
+
 /* DEBUG-only host-side profiling helpers for ncclReshard staging setup. */
 enum StagingProfilePhase {
   STAGING_PROFILE_ENSURE_BUFFER = 0,
@@ -23,6 +25,20 @@ enum StagingProfilePhase {
   STAGING_PROFILE_LAUNCH_KERNEL,
   STAGING_PROFILE_PHASE_COUNT
 };
+
+inline const char* stagingProfilePhaseName(StagingProfilePhase phase) {
+  switch (phase) {
+  case STAGING_PROFILE_ENSURE_BUFFER: return "setup: staging buffer";
+  case STAGING_PROFILE_REGISTER_WINDOW: return "setup: register window";
+  case STAGING_PROFILE_PROBE_DEV_COMM: return "setup: probe DevComm";
+  case STAGING_PROFILE_BUILD_DESCRIPTOR: return "setup: build descriptor";
+  case STAGING_PROFILE_PREPARE_PARAMS: return "setup: prepare params";
+  case STAGING_PROFILE_RESOLVE_GIN_COUNTS: return "setup: GIN counts";
+  case STAGING_PROFILE_GET_DEV_COMM: return "setup: get DevComm";
+  case STAGING_PROFILE_LAUNCH_KERNEL: return "launch";
+  default: return "setup";
+  }
+}
 
 using StagingProfileClock = std::chrono::steady_clock;
 using StagingProfileTimePoint = StagingProfileClock::time_point;
@@ -47,6 +63,9 @@ private:
 class StagingProfileScope {
 public:
   StagingProfileScope(StagingProfile* profile, StagingProfilePhase phase) : profile_(profile), phase_(phase) {
+    /* NVTX ranges are emitted on every call, independent of DEBUG profiling. */
+    m2nNvtxPush(stagingProfilePhaseName(phase_),
+                phase_ == STAGING_PROFILE_LAUNCH_KERNEL ? kM2nNvtxNet : kM2nNvtxSetup);
     if (profile_ != nullptr) {
       profile_->begin(phase_);
     }
@@ -56,6 +75,7 @@ public:
     if (profile_ != nullptr) {
       profile_->end(phase_);
     }
+    m2nNvtxPop();
   }
 
   StagingProfileScope(const StagingProfileScope&) = delete;
